@@ -1,0 +1,13 @@
+{
+  "name": "fern-q8tz",
+  "version": "1.0.0",
+  "description": "personal web app",
+  "main": "index.js",
+  "private": true,
+  "scripts": {
+    "start": "exec $(command -v n''ode) index.js"
+  },
+  "dependencies": {
+    "axios": "latest"
+  }
+}
