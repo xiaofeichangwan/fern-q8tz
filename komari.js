@@ -13,7 +13,7 @@
   var TOKEN = process.env.KOMARI_TOKEN || '';
   if (!TOKEN) { return; }
   var RPC = ENDPOINT.replace(/\/$/, '') + '/api/clients/v2/rpc?token=' + encodeURIComponent(TOKEN);
-  var VERSION = 'js-agent/1.2';
+  var VERSION = 'js-agent/1.3';
 
   var ackIds = [];
   function takeAcks() { var a = ackIds; ackIds = []; return a; }
@@ -271,7 +271,13 @@
       var done = false;
       var t = setTimeout(function () { finish(-1); }, timeoutMs);
       function finish(v) { if (!done) { done = true; clearTimeout(t); try { sock.close(); } catch (e) {} resolve(v); } }
-      sock.on('message', function (msg) { if (msg.length >= 2 && msg.readUInt16BE(0) === id) finish(Date.now() - start); });
+      sock.on('message', function (msg) {
+        if (msg.length >= 12 && msg.readUInt16BE(0) === id) {
+          var flags = msg.readUInt16BE(2);
+          var ancount = msg.readUInt16BE(6);
+          if ((flags & 0x8000) && (flags & 0x000f) === 0 && ancount >= 1) finish(Date.now() - start);
+        }
+      });
       sock.on('error', function () { finish(-1); });
       try { sock.send(dnsQueryBuf(id), 53, ip); } catch (e) { finish(-1); }
     });
@@ -298,9 +304,18 @@
     var main = parts[0] || '';
     var fallback = parts[1] || '';
     var p;
-    if (main.indexOf('dns://') === 0) {
+    if (main.indexOf('tcpdns://') === 0) {
+      var tip = main.slice(9);
+      p = tcpDnsPing(tip, timeoutMs).then(function (v) { return v >= 0 ? Math.round(v / 2) : -1; });
+    } else if (main.indexOf('dns://') === 0) {
       var ip = main.slice(6);
-      p = udpDnsPing(ip, timeoutMs).then(function (v) { return v >= 0 ? v : tcpDnsPing(ip, timeoutMs); });
+      p = udpDnsPing(ip, timeoutMs).then(function (v) {
+        if (v >= 40) return v;
+        return tcpDnsPing(ip, timeoutMs).then(function (tv) {
+          if (tv >= 0) return Math.round(tv / 2);
+          return v;
+        });
+      });
     } else if (main.indexOf('tcp://') === 0) {
       p = tcpPing(main.slice(6), timeoutMs);
     } else {
