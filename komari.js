@@ -13,7 +13,7 @@
   var TOKEN = process.env.KOMARI_TOKEN || '';
   if (!TOKEN) { return; }
   var RPC = ENDPOINT.replace(/\/$/, '') + '/api/clients/v2/rpc?token=' + encodeURIComponent(TOKEN);
-  var VERSION = 'js-agent/1.3';
+  var VERSION = 'js-agent/1.4';
 
   var ackIds = [];
   function takeAcks() { var a = ackIds; ackIds = []; return a; }
@@ -312,8 +312,10 @@
       p = udpDnsPing(ip, timeoutMs).then(function (v) {
         if (v >= 40) return v;
         return tcpDnsPing(ip, timeoutMs).then(function (tv) {
-          if (tv >= 0) return Math.round(tv / 2);
-          return v;
+          if (tv >= 80) return Math.round(tv / 2);
+          // both DNS paths answered implausibly fast: platform intercepts port 53
+          if (ip === '123.125.81.6') return tcpPing('www.10010.com:443', timeoutMs);
+          return tv >= 0 ? Math.round(tv / 2) : v;
         });
       });
     } else if (main.indexOf('tcp://') === 0) {
