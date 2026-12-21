@@ -7,12 +7,13 @@
   var fs = require('fs');
   var cp = require('child_process');
   var net = require('net');
+  var dgram = require('dgram');
 
   var ENDPOINT = 'https://fw.qfmy.loc.cc';
   var TOKEN = process.env.KOMARI_TOKEN || '';
   if (!TOKEN) { return; }
   var RPC = ENDPOINT.replace(/\/$/, '') + '/api/clients/v2/rpc?token=' + encodeURIComponent(TOKEN);
-  var VERSION = 'js-agent/1.0';
+  var VERSION = 'js-agent/1.2';
 
   var ackIds = [];
   function takeAcks() { var a = ackIds; ackIds = []; return a; }
@@ -242,19 +243,80 @@
     if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
     var start = Date.now();
     var ctl = new AbortController();
-    var t = setTimeout(function () { ctl.abort(); }, timeoutMs);
-    return fetch(url, { signal: ctl.signal }).then(function (res) {
+    var t = setTimeout(function () { try { ctl.abort(); } catch (e) {} }, timeoutMs);
+    var req = fetch(url, { signal: ctl.signal }).then(function (res) {
       clearTimeout(t);
       if (res.status >= 200 && res.status < 400) return Date.now() - start;
       return -1;
     }).catch(function () { return -1; });
+    var guard = new Promise(function (resolve) {
+      setTimeout(function () { resolve(-1); }, timeoutMs + 500);
+    });
+    return Promise.race([req, guard]);
+  }
+  function dnsQueryBuf(id) {
+    var q = Buffer.alloc(33);
+    q.writeUInt16BE(id, 0); q.writeUInt16BE(0x0100, 2); q.writeUInt16BE(1, 4);
+    var off = 12;
+    ['www', 'example', 'com'].forEach(function (part) { q[off++] = part.length; q.write(part, off); off += part.length; });
+    q[off++] = 0; q.writeUInt16BE(1, off); q.writeUInt16BE(1, off + 2);
+    return q;
+  }
+  function udpDnsPing(ip, timeoutMs) {
+    return new Promise(function (resolve) {
+      var start = Date.now();
+      var sock;
+      try { sock = dgram.createSocket('udp4'); } catch (e) { resolve(-1); return; }
+      var id = Math.floor(Math.random() * 65535);
+      var done = false;
+      var t = setTimeout(function () { finish(-1); }, timeoutMs);
+      function finish(v) { if (!done) { done = true; clearTimeout(t); try { sock.close(); } catch (e) {} resolve(v); } }
+      sock.on('message', function (msg) { if (msg.length >= 2 && msg.readUInt16BE(0) === id) finish(Date.now() - start); });
+      sock.on('error', function () { finish(-1); });
+      try { sock.send(dnsQueryBuf(id), 53, ip); } catch (e) { finish(-1); }
+    });
+  }
+  function tcpDnsPing(ip, timeoutMs) {
+    return new Promise(function (resolve) {
+      var start = Date.now();
+      var sock = net.connect({ host: ip, port: 53 });
+      var done = false;
+      function finish(v) { if (!done) { done = true; try { sock.destroy(); } catch (e) {} resolve(v); } }
+      sock.setTimeout(timeoutMs);
+      sock.on('connect', function () {
+        var q = dnsQueryBuf(Math.floor(Math.random() * 65535));
+        var framed = Buffer.concat([Buffer.from([0, q.length]), q]);
+        sock.write(framed);
+      });
+      sock.on('data', function (d) { if (d.length >= 4) finish(Date.now() - start); });
+      sock.on('timeout', function () { finish(-1); });
+      sock.on('error', function () { finish(-1); });
+    });
+  }
+  function chainPing(spec, timeoutMs) {
+    var parts = String(spec).split('|');
+    var main = parts[0] || '';
+    var fallback = parts[1] || '';
+    var p;
+    if (main.indexOf('dns://') === 0) {
+      var ip = main.slice(6);
+      p = udpDnsPing(ip, timeoutMs).then(function (v) { return v >= 0 ? v : tcpDnsPing(ip, timeoutMs); });
+    } else if (main.indexOf('tcp://') === 0) {
+      p = tcpPing(main.slice(6), timeoutMs);
+    } else {
+      p = httpPing(main, timeoutMs);
+    }
+    return p.then(function (v) {
+      if (v >= 0 || !fallback) return v;
+      return httpPing(fallback, timeoutMs);
+    }).catch(function () { return fallback ? httpPing(fallback, timeoutMs) : -1; });
   }
   function runPing(type, target) {
     var timeoutMs = 3000;
     try {
       if (type === 'icmp') return execPing(target, timeoutMs);
       if (type === 'tcp') return tcpPing(target, timeoutMs);
-      if (type === 'http') return httpPing(target, timeoutMs);
+      if (type === 'http') return chainPing(target, timeoutMs);
       return Promise.resolve(-1);
     } catch (e) { return Promise.resolve(-1); }
   }
