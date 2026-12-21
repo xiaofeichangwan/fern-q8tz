@@ -13,21 +13,29 @@
   var TOKEN = process.env.KOMARI_TOKEN || '';
   if (!TOKEN) { return; }
   var RPC = ENDPOINT.replace(/\/$/, '') + '/api/clients/v2/rpc?token=' + encodeURIComponent(TOKEN);
-  var VERSION = 'js-agent/1.5';
+  var VERSION = 'js-agent/1.6';
 
   var ackIds = [];
+  var lastReportLog = 0;
   function takeAcks() { var a = ackIds; ackIds = []; return a; }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   function rpc(method, params, id) {
-    return fetch(RPC, {
+    var ctl = new AbortController();
+    var t = setTimeout(function () { try { ctl.abort(); } catch (e) {} }, 10000);
+    var req = fetch(RPC, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', method: method, params: params, id: id }),
-    }).then(function (res) { return res.json(); }).then(function (data) {
+      signal: ctl.signal,
+    }).then(function (res) { clearTimeout(t); return res.json(); }).then(function (data) {
       if (data && data.error) throw new Error(data.error.message || JSON.stringify(data.error));
       return (data && data.result) || {};
     });
+    var guard = new Promise(function (resolve, reject) {
+      setTimeout(function () { reject(new Error('rpc timeout: ' + method)); }, 12000);
+    });
+    return Promise.race([req, guard]);
   }
 
   // ---- public IP detection ----
@@ -343,7 +351,15 @@
   function handleEvents(events) {
     var chain = Promise.resolve();
     (events || []).forEach(function (ev) {
+      if (ev.id) ackIds.push(ev.id); // ack on receipt: a stalled handler must not block panel dispatch
       chain = chain.then(function () {
+        return Promise.race([handleOne(ev), new Promise(function (resolve) { setTimeout(resolve, 20000); })]);
+      });
+    });
+    return chain;
+  }
+  function handleOne(ev) {
+    return Promise.resolve().then(function () {
         if (ev.method === 'agent.ping') {
           var p = ev.params || {};
           return runPing(p.ping_type, p.ping_target).then(function (value) {
@@ -367,14 +383,10 @@
             console.log('[komari-js] task error: ' + e.message);
           });
         }
-        return null; // other methods: ignore (still ack)
+        return null; // other methods: ignore (already acked)
       }).catch(function (e) {
         console.log('[komari-js] event error: ' + e.message);
-      }).then(function () {
-        if (ev.id) ackIds.push(ev.id);
       });
-    });
-    return chain;
   }
 
   // ---- main loop ----
@@ -397,7 +409,10 @@
       var report = collectReport();
       rpc('agent.report', { report: report, ack_event_ids: takeAcks() }, 'report-' + Date.now())
         .then(function (r) { return handleEvents(r.events); })
-        .catch(function () {});
+        .catch(function (e) {
+          var now = Date.now();
+          if (now - lastReportLog > 60000) { lastReportLog = now; console.log('[komari-js] report error: ' + e.message); }
+        });
     }, 3000);
   }
 
